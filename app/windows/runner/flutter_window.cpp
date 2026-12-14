@@ -67,7 +67,19 @@ void HandleFileTools(const flutter::MethodCall<Value>& call,
     PIDLIST_ABSOLUTE item = nullptr;
     HRESULT hr = SHParseDisplayName(wide.data(), nullptr, &item, 0, nullptr);
     if (SUCCEEDED(hr) && item != nullptr) {
-      hr = SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
+      // Supply the parent folder and the child PIDL explicitly. Some
+      // shell namespace providers do not support selection using cidl=0.
+      PIDLIST_ABSOLUTE parent = ILCloneFull(item);
+      if (parent != nullptr && ILRemoveLastID(parent)) {
+        PCUITEMID_CHILD child = ILFindLastID(item);
+        hr = SHOpenFolderAndSelectItems(parent, 1, &child, 0);
+      } else {
+        hr = E_FAIL;
+      }
+      if (parent != nullptr) CoTaskMemFree(parent);
+      if (FAILED(hr)) {
+        hr = SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
+      }
     } else if (SUCCEEDED(hr)) {
       hr = E_FAIL;
     }
@@ -105,16 +117,17 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
-  auto file_tools = std::make_unique<flutter::MethodChannel<Value>>(
+  file_tools_ = std::make_unique<flutter::MethodChannel<Value>>(
       flutter_controller_->engine()->messenger(),
       "org.localsend.localsend_app/windows_file_tools",
       &flutter::StandardMethodCodec::GetInstance());
-  file_tools->SetMethodCallHandler(HandleFileTools);
+  file_tools_->SetMethodCallHandler(HandleFileTools);
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
   return true;
 }
 
 void FlutterWindow::OnDestroy() {
+  file_tools_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
