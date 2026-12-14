@@ -21,6 +21,16 @@ jobs:
       - name: Build
         working-directory: app
         run: flutter build windows --release --verbose
+      - name: Verify SQLite is included in release bundle
+        shell: pwsh
+        run: |
+          $release = 'app/build/windows/x64/runner/Release'
+          $dll = Join-Path $release 'sqlite3.dll'
+          if (!(Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Missing sqlite3.dll in release bundle" }
+          $manifest = Join-Path $release 'data/flutter_assets/NativeAssetsManifest.json'
+          if (!(Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Missing native assets manifest" }
+          if (!(Select-String -LiteralPath $manifest -Pattern 'sqlite3' -Quiet)) { throw "SQLite not registered in native assets manifest" }
+          Write-Host "Verified SQLite native asset: $dll"
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
       - name: Create installer
@@ -30,7 +40,7 @@ jobs:
           $lines = @(
             '[Setup]',
             'AppName=LocalSend Fast History Test',
-            'AppVersion=1.0',
+            'AppVersion=1.0.1',
             'DefaultDirName={localappdata}\\Programs\\LocalSend Fast History Test',
             'DefaultGroupName=LocalSend Fast History Test',
             'OutputDir=installer',
