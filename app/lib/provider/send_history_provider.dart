@@ -72,6 +72,12 @@ class SendHistoryService {
     return (await runSendHistoryDatabaseOperation(await _database(), 'receivers', {'days': retentionDays})) as List<String>;
   });
 
+  Future<List<SendHistoryEntry>> transferEntries(String sessionId, DateTime start, DateTime end) => _enqueue(() async {
+    return (await runSendHistoryDatabaseOperation(await _database(), 'transfer', {
+      'sessionId': sessionId, 'start': start.microsecondsSinceEpoch, 'end': end.microsecondsSinceEpoch, 'days': retentionDays,
+    })) as List<SendHistoryEntry>;
+  });
+
   Future<void> addEntries(List<SendHistoryEntry> entries) => _enqueue(() async {
     if (entries.isEmpty) return;
     await runSendHistoryDatabaseOperation(await _database(), 'add', {'entries': entries, 'days': retentionDays});
@@ -146,6 +152,17 @@ void _prune(Database db, int days) {
   }
 }
 
+SendHistoryEntry _entryFromRow(Row row) => SendHistoryEntry(
+        id: row['id'] as String,
+        fileName: row['file_name'] as String,
+        fileSize: row['file_size'] as int,
+        receiverAlias: row['receiver'] as String,
+        timestamp: DateTime.fromMicrosecondsSinceEpoch(row['sent_at'] as int, isUtc: true),
+        succeeded: row['succeeded'] == 1,
+        sourcePath: row['source_path'] as String?,
+        receiverFingerprint: row['receiver_fingerprint'] as String?,
+      );
+
 Object? _executeSql(String path, String action, Map<String, Object?> args) {
   Directory(p.dirname(path)).createSync(recursive: true);
   final db = sqlite3.open(path);
@@ -185,6 +202,19 @@ Object? _executeSql(String path, String action, Map<String, Object?> args) {
           : db.select("SELECT DISTINCT receiver FROM outgoing_history WHERE receiver <> '' ORDER BY receiver COLLATE NOCASE");
       return rows.map((row) => row['receiver'] as String).toList();
     }
+    if (action == 'transfer') {
+      final id = args['sessionId'] as String;
+      final days = args['days'] as int;
+      final start = args['start'] as int;
+      final cutoff = days > 0 ? DateTime.now().toUtc().subtract(Duration(days: days)).microsecondsSinceEpoch : start;
+      // IDs are session UUID + underscore + file UUID. The primary-key range
+      // retrieves only the selected transfer, not the entire database.
+      final rows = db.select(
+        'SELECT * FROM outgoing_history WHERE (id = ? OR (id >= ? AND id < ?)) AND sent_at >= ? AND sent_at < ? ORDER BY sent_at DESC, id DESC',
+        [id, id + '_', id + '`', start > cutoff ? start : cutoff, args['end']],
+      );
+      return rows.map(_entryFromRow).toList();
+    }
     if (action == 'query') {
       final conditions = <String>[];
       final parameters = <Object?>[];
@@ -216,16 +246,7 @@ Object? _executeSql(String path, String action, Map<String, Object?> args) {
       final where = conditions.isEmpty ? '' : ' WHERE ' + conditions.join(' AND ');
       final rows = db.select('SELECT * FROM outgoing_history' + where +
           ' ORDER BY sent_at DESC, id DESC LIMIT ?', [...parameters, sendHistoryPageSize + 1]);
-      final entries = rows.take(sendHistoryPageSize).map((row) => SendHistoryEntry(
-        id: row['id'] as String,
-        fileName: row['file_name'] as String,
-        fileSize: row['file_size'] as int,
-        receiverAlias: row['receiver'] as String,
-        timestamp: DateTime.fromMicrosecondsSinceEpoch(row['sent_at'] as int, isUtc: true),
-        succeeded: row['succeeded'] == 1,
-        sourcePath: row['source_path'] as String?,
-        receiverFingerprint: row['receiver_fingerprint'] as String?,
-      )).toList();
+      final entries = rows.take(sendHistoryPageSize).map(_entryFromRow).toList();
       return SendHistoryResult(entries, rows.length > sendHistoryPageSize);
     }
     _transaction(db, () {
