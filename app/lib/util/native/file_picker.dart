@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show File, FileSystemEntity, FileSystemEntityType;
+import 'dart:io' show FileSystemEntity, FileSystemEntityType;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
@@ -293,13 +293,12 @@ Future<void> _pickText(BuildContext context, Ref ref) async {
 
 Future<bool> _addWindowsClipboardPaths(Ref ref, List<String> paths) async {
   if (paths.isEmpty) return false;
-  final files = <File>[];
+  final files = <XFile>[];
   final directories = <String>[];
-  // Validate the entire selection first; do not partially reinterpret text.
   for (final path in paths) {
     final type = await FileSystemEntity.type(path);
     if (type == FileSystemEntityType.file) {
-      files.add(File(path));
+      files.add(XFile(path));
     } else if (type == FileSystemEntityType.directory) {
       directories.add(path);
     } else {
@@ -307,8 +306,9 @@ Future<bool> _addWindowsClipboardPaths(Ref ref, List<String> paths) async {
     }
   }
   if (files.isNotEmpty) {
+    // Use the original LocalSend converter, which preserves the source path.
     await ref.redux(selectedSendingFilesProvider).dispatchAsync(
-      AddFilesAction(files: files, converter: CrossFileConverters.convertFile),
+      AddFilesAction(files: files, converter: CrossFileConverters.convertXFile),
     );
   }
   for (final path in directories) {
@@ -320,23 +320,18 @@ Future<bool> _addWindowsClipboardPaths(Ref ref, List<String> paths) async {
 Future<void> _pickClipboard(BuildContext context, Ref ref) async {
   final windows = checkPlatform([TargetPlatform.windows]);
   if (windows) {
-    try {
-      final paths = await readWindowsClipboardFilePaths();
-      if (paths.isNotEmpty) {
-        if (!await _addWindowsClipboardPaths(ref, paths) && context.mounted) {
-          final ar = Localizations.localeOf(context).languageCode == 'ar';
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(
-            ar ? 'تعذر العثور على الملفات المنسوخة في مساراتها الأصلية.' : 'Copied files could not be found at their original paths.',
-          )));
-        }
-        return; // Never turn an Explorer file selection into a clipboard image or text.
-      }
-    } catch (e, stack) {
-      _logger.warning('Could not read Windows clipboard files', e, stack);
+    final paths = await readClipboardPathsWithFallback(
+      primary: Pasteboard.files,
+      secondary: readWindowsClipboardFilePaths,
+      onError: (error, stack) => _logger.warning('Clipboard file reader unavailable', error, stack),
+    );
+    if (paths.isNotEmpty) {
+      if (await _addWindowsClipboardPaths(ref, paths)) return;
+      // File clipboard entries may have vanished. Do not send an unrelated image.
       if (context.mounted) {
-        final ar = Localizations.localeOf(context).languageCode == 'ar';
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(
-          ar ? 'تعذر قراءة الحافظة. أعد نسخ الملف وحاول مجدداً.' : 'Could not read clipboard. Copy the file and try again.',
+        final ar = Localizations.maybeLocaleOf(context)?.languageCode == 'ar';
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(
+          ar ? 'تعذر العثور على الملف المنسوخ. أعد نسخه من مجلده.' : 'Copied file not found. Copy it again from its folder.',
         )));
       }
       return;
@@ -381,7 +376,7 @@ Future<void> _pickClipboard(BuildContext context, Ref ref) async {
     return;
   }
 
-  final List<String> files = windows ? const [] : await Pasteboard.files();
+  final List<String> files = await Pasteboard.files();
   if (files.isNotEmpty) {
     await ref
         .redux(selectedSendingFilesProvider)
