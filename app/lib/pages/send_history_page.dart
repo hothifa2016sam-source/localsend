@@ -280,7 +280,10 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
           _notify('تعذر فتح الملف: ' + result.message.toString(), 'Unable to open file: ' + result.message.toString());
         }
       } else if (action == 'folder' && Platform.isWindows) {
-        await revealWindowsFile(file.absolute.path);
+        final selected = await revealWindowsFile(file.absolute.path);
+        if (!selected) {
+          _notify('تم فتح المجلد الأصلي، لكن تعذر تحديد الملف تلقائياً.', 'Original folder opened; automatic file selection was unavailable.');
+        }
       } else if (action == 'resend') {
         // Add to the normal selection rather than silently sending to a device.
         await context.redux(selectedSendingFilesProvider).dispatchAsync(
@@ -288,10 +291,28 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
         );
         if (mounted) Navigator.of(context).pop();
       }
-    } catch (_) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(_tr('تعذر فتح الملف أو إضافته للإرسال.', 'Could not open or select the file.')),
-      ));
+    } catch (error) {
+      if (!mounted) return;
+      final details = 'Action: ' + action + '\nFile: ' + entry.fileName +
+          '\nSaved path: ' + (entry.sourcePath ?? '(none)') + '\nError: ' + error.toString();
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(_tr('تعذر تنفيذ عملية الملف', 'File action failed')),
+          content: SingleChildScrollView(child: SelectableText(details)),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: details));
+                if (dialogContext.mounted) Navigator.pop(dialogContext);
+              },
+              child: Text(_tr('نسخ تفاصيل الخطأ', 'Copy error details')),
+            ),
+            TextButton(onPressed: () => Navigator.pop(dialogContext),
+                child: Text(_tr('إغلاق', 'Close'))),
+          ],
+        ),
+      );
     }
   }
 
@@ -454,7 +475,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
     }
     return Scaffold(
       appBar: AppBar(
-        title: Text(_tr('سجل الإرسال', 'Send history')),
+        title: Text(_tr('سجل الإرسال', 'Send history') + ' · 1.0.4'),
         actions: [
           IconButton(tooltip: _tr('تحديث', 'Refresh'), icon: const Icon(Icons.refresh),
             onPressed: () => _load(reset: true)),
