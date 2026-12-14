@@ -40,11 +40,11 @@ jobs:
           $lines = @(
             '[Setup]',
             'AppName=LocalSend Fast History Test',
-            'AppVersion=1.0.4',
+            'AppVersion=1.0.5',
             'DefaultDirName={localappdata}\\Programs\\LocalSend Fast History Test',
             'DefaultGroupName=LocalSend Fast History Test',
             'OutputDir=installer',
-            'OutputBaseFilename=LocalSend-Fast-History-1.0.4-Windows-x64',
+            'OutputBaseFilename=LocalSend-Fast-History-1.0.5-Windows-x64',
             'PrivilegesRequired=lowest',
             '[Files]',
             ('Source: "' + $source + '\\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs'),
@@ -55,6 +55,6 @@ jobs:
           & "${env:ProgramFiles(x86)}\\Inno Setup 6\\ISCC.exe" setup.iss
       - uses: actions/upload-artifact@v4
         with:
-          name: LocalSend-Fast-History-1.0.4-Windows-x64
+          name: LocalSend-Fast-History-1.0.5-Windows-x64
           path: installer/*.exe
           if-no-files-found: error
