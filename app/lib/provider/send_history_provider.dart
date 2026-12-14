@@ -51,12 +51,14 @@ class SendHistoryService {
 
   Future<SendHistoryResult> query({
     String search = '',
+    String? receiver,
     DateTime? start,
     DateTime? endExclusive,
     SendHistoryEntry? after,
   }) => _enqueue(() async {
     final result = await runSendHistoryDatabaseOperation(await _database(), 'query', {
       'search': search.trim().toLowerCase(),
+      'receiver': receiver,
       'start': start?.microsecondsSinceEpoch,
       'end': endExclusive?.microsecondsSinceEpoch,
       'cursorTime': after?.timestamp.microsecondsSinceEpoch,
@@ -64,6 +66,10 @@ class SendHistoryService {
       'days': retentionDays,
     });
     return result as SendHistoryResult;
+  });
+
+  Future<List<String>> receivers() => _enqueue(() async {
+    return (await runSendHistoryDatabaseOperation(await _database(), 'receivers', {'days': retentionDays})) as List<String>;
   });
 
   Future<void> addEntries(List<SendHistoryEntry> entries) => _enqueue(() async {
@@ -113,19 +119,20 @@ void _transaction(Database db, void Function() work) {
 
 void _upsert(Database db, Iterable<SendHistoryEntry> entries) {
   final statement = db.prepare('''
-    INSERT INTO outgoing_history(id, file_name, file_size, receiver, sent_at, succeeded, source_path, search_text)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO outgoing_history(id, file_name, file_size, receiver, sent_at, succeeded, source_path, search_text, receiver_fingerprint)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET file_name=excluded.file_name,
       file_size=excluded.file_size, receiver=excluded.receiver,
       sent_at=excluded.sent_at, succeeded=excluded.succeeded,
       source_path=COALESCE(excluded.source_path, outgoing_history.source_path),
-      search_text=excluded.search_text
+      search_text=excluded.search_text,
+      receiver_fingerprint=COALESCE(excluded.receiver_fingerprint, outgoing_history.receiver_fingerprint)
   ''');
   try {
     for (final e in entries) {
       statement.execute([e.id, e.fileName, e.fileSize, e.receiverAlias,
         e.timestamp.microsecondsSinceEpoch, e.succeeded ? 1 : 0,
-        e.sourcePath, (e.fileName + '\n' + e.receiverAlias).toLowerCase()]);
+        e.sourcePath, (e.fileName + '\n' + e.receiverAlias).toLowerCase(), e.receiverFingerprint]);
     }
   } finally {
     statement.dispose();
@@ -151,9 +158,14 @@ Object? _executeSql(String path, String action, Map<String, Object?> args) {
           CREATE TABLE IF NOT EXISTS outgoing_history (
             id TEXT PRIMARY KEY, file_name TEXT NOT NULL, file_size INTEGER NOT NULL,
             receiver TEXT NOT NULL, sent_at INTEGER NOT NULL, succeeded INTEGER NOT NULL,
-            source_path TEXT, search_text TEXT NOT NULL
+            source_path TEXT, search_text TEXT NOT NULL, receiver_fingerprint TEXT
           )
         ''');
+        // Additive migration: preserve existing history and source paths.
+        if (!db.select('PRAGMA table_info(outgoing_history)').any((row) => row['name'] == 'receiver_fingerprint')) {
+          db.execute('ALTER TABLE outgoing_history ADD COLUMN receiver_fingerprint TEXT');
+        }
+        db.execute('CREATE INDEX IF NOT EXISTS outgoing_history_receiver_date ON outgoing_history(receiver, sent_at DESC, id DESC)');
         db.execute('CREATE INDEX IF NOT EXISTS outgoing_history_date ON outgoing_history(sent_at DESC, id DESC)');
         db.execute('CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY)');
         if (db.select("SELECT key FROM history_meta WHERE key='legacy_imported'").isEmpty) {
@@ -165,6 +177,14 @@ Object? _executeSql(String path, String action, Map<String, Object?> args) {
       });
       return null;
     }
+    if (action == 'receivers') {
+      final days = args['days'] as int;
+      final rows = days > 0
+          ? db.select("SELECT DISTINCT receiver FROM outgoing_history WHERE receiver <> '' AND sent_at >= ? ORDER BY receiver COLLATE NOCASE",
+              [DateTime.now().toUtc().subtract(Duration(days: days)).microsecondsSinceEpoch])
+          : db.select("SELECT DISTINCT receiver FROM outgoing_history WHERE receiver <> '' ORDER BY receiver COLLATE NOCASE");
+      return rows.map((row) => row['receiver'] as String).toList();
+    }
     if (action == 'query') {
       final conditions = <String>[];
       final parameters = <Object?>[];
@@ -172,6 +192,10 @@ Object? _executeSql(String path, String action, Map<String, Object?> args) {
       if (days > 0) {
         conditions.add('sent_at >= ?');
         parameters.add(DateTime.now().toUtc().subtract(Duration(days: days)).microsecondsSinceEpoch);
+      }
+      if (args['receiver'] != null) {
+        conditions.add('receiver = ?');
+        parameters.add(args['receiver']);
       }
       if (args['start'] != null) {
         conditions.add('sent_at >= ?');
@@ -200,6 +224,7 @@ Object? _executeSql(String path, String action, Map<String, Object?> args) {
         timestamp: DateTime.fromMicrosecondsSinceEpoch(row['sent_at'] as int, isUtc: true),
         succeeded: row['succeeded'] == 1,
         sourcePath: row['source_path'] as String?,
+        receiverFingerprint: row['receiver_fingerprint'] as String?,
       )).toList();
       return SendHistoryResult(entries, rows.length > sendHistoryPageSize);
     }
