@@ -364,6 +364,8 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
               child: Column(children: [
                 Text(_tr('تعذر قراءة سجل الإرسال.', 'Unable to load send history.')),
                 TextButton(onPressed: () => _load(reset: true), child: Text(_tr('إعادة المحاولة', 'Retry'))),
+                TextButton(onPressed: () => Clipboard.setData(ClipboardData(text: _error.toString())),
+                  child: Text(_tr('نسخ تفاصيل الخطأ', 'Copy error details'))),
               ]),
             );
             if (_hasMore) return Center(child: TextButton(
