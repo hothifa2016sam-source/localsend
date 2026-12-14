@@ -475,7 +475,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
     }
     return Scaffold(
       appBar: AppBar(
-        title: Text(_tr('سجل الإرسال', 'Send history') + ' · 1.0.4'),
+        title: Text(_tr('سجل الإرسال', 'Send history') + ' · 1.0.5'),
         actions: [
           IconButton(tooltip: _tr('تحديث', 'Refresh'), icon: const Icon(Icons.refresh),
             onPressed: () => _load(reset: true)),
