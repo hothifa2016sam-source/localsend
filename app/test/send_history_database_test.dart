@@ -40,6 +40,13 @@ void main() {
     expect((await query(search: 'FILE 124')).entries.single.id, '0124');
     expect((await query(start: timestamp.microsecondsSinceEpoch)).entries.length, 50);
     expect((await query(end: timestamp.microsecondsSinceEpoch)).entries, isEmpty);
+    await operation('link', {'id': '0000', 'path': 'C:/Old.pdf'});
+    final linked = (await query(search: 'جهاز')).entries.single;
+    expect(linked.sourcePath, 'C:/Old.pdf');
+    expect(linked.fileName, 'File 0.pdf');
+    expect(linked.receiverAlias, 'جهاز الطباعة');
+    await operation('link', {'id': 'missing', 'path': 'C:/Missing.pdf'});
+    expect((await query(search: 'Missing')).entries, isEmpty);
     final newEntry = SendHistoryEntry(id: 'new', fileName: 'New.pdf', fileSize: 123,
       receiverAlias: 'Printer', timestamp: timestamp.add(const Duration(days: 1)),
       succeeded: true, sourcePath: 'C:/New.pdf');
