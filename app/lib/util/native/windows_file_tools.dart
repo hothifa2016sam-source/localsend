@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
@@ -15,8 +17,34 @@ Future<List<String>> readWindowsClipboardFilePaths() async {
   }
 }
 
-Future<void> revealWindowsFile(String path) =>
-    _windowsFileTools.invokeMethod<void>('revealFile', path);
+/// Returns true if Explorer selected the file, false if the fallback only
+/// opened the verified parent folder.
+Future<bool> revealWindowsFile(String path) async {
+  final absolute = p.windows.normalize(File(path).absolute.path);
+  final folder = p.windows.dirname(absolute);
+  if (!await File(absolute).exists()) {
+    throw FileSystemException('Original file does not exist', absolute);
+  }
+  try {
+    await _windowsFileTools.invokeMethod<void>('revealFile', absolute);
+    return true;
+  } catch (nativeError) {
+    // Do not use /select, with a combined argument: quoting rules can cause
+    // Explorer to silently open the wrong location. Open the verified folder
+    // as a single argument, without a command shell.
+    if (!await Directory(folder).exists()) {
+      throw FileSystemException('Original folder does not exist', folder);
+    }
+    try {
+      final root = Platform.environment['SystemRoot'] ?? r'C:\Windows';
+      await Process.start(p.windows.join(root, 'explorer.exe'), [folder],
+          mode: ProcessStartMode.detached, runInShell: false);
+      return false;
+    } catch (fallbackError) {
+      throw StateError('Windows Shell: $nativeError; Explorer fallback: $fallbackError');
+    }
+  }
+}
 
 // Explorer's Copy as path may provide one quoted absolute path per line.
 // Ordinary clipboard text remains text. Existence is checked by the caller.
