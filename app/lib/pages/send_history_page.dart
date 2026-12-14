@@ -6,6 +6,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:localsend_app/model/persistence/send_history_entry.dart';
+import 'package:localsend_app/model/cross_file.dart';
+import 'package:localsend_app/provider/network/nearby_devices_provider.dart';
+import 'package:localsend_app/provider/network/send_provider.dart';
 import 'package:localsend_app/provider/send_history_provider.dart';
 import 'package:localsend_app/provider/selection/selected_sending_files_provider.dart';
 import 'package:localsend_app/util/native/cross_file_converters.dart';
@@ -17,6 +20,12 @@ import 'package:open_file/open_file.dart';
 import 'package:refena_flutter/refena_flutter.dart';
 
 enum _DateFilter { all, today, yesterday, lastSeven, lastThirty, single, custom }
+
+class _TransferGroup {
+  final String key;
+  final List<SendHistoryEntry> entries = [];
+  _TransferGroup(this.key);
+}
 
 class SendHistoryPage extends StatefulWidget {
   const SendHistoryPage({super.key});
@@ -30,6 +39,12 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
   final _scroll = ScrollController();
   final _entries = <SendHistoryEntry>[];
   final _collapsed = <DateTime>{};
+  final _expandedTransfers = <String>{};
+  final _selected = <String, SendHistoryEntry>{};
+  List<String> _receivers = [];
+  String? _receiver;
+  bool _busy = false;
+  bool _selectMode = false;
   late final SendHistoryService _service;
   Timer? _debounce;
   _DateFilter _filter = _DateFilter.all;
@@ -50,7 +65,10 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
     _search.addListener(_searchChanged);
     _scroll.addListener(_scrolled);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_load(reset: true));
+      if (mounted) {
+        unawaited(_loadReceivers());
+        unawaited(_load(reset: true));
+      }
     });
   }
 
@@ -64,7 +82,129 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
   }
 
   void _changed() {
-    if (mounted) unawaited(_load(reset: true));
+    if (!mounted) return;
+    unawaited(_loadReceivers());
+    unawaited(_load(reset: true));
+  }
+
+  Future<void> _loadReceivers() async {
+    try {
+      final receivers = await _service.receivers();
+      if (!mounted) return;
+      setState(() {
+        _receivers = receivers;
+        if (_receiver != null && !_receivers.contains(_receiver)) _receiver = null;
+      });
+    } catch (_) {
+      // A list of devices is optional; the history query still reports errors.
+    }
+  }
+
+  void _toggleSelection(SendHistoryEntry entry) {
+    setState(() {
+      _selectMode = true;
+      if (_selected.remove(entry.id) == null) _selected[entry.id] = entry;
+    });
+  }
+
+  void _toggleGroup(_TransferGroup group) {
+    setState(() {
+      _selectMode = true;
+      final all = group.entries.every((e) => _selected.containsKey(e.id));
+      for (final e in group.entries) {
+        if (all) {
+          _selected.remove(e.id);
+        } else {
+          _selected[e.id] = e;
+        }
+      }
+    });
+  }
+
+  Future<void> _bulkResend(List<SendHistoryEntry> entries, {required bool sameDevice}) async {
+    if (_busy || entries.isEmpty) return;
+    setState(() => _busy = true);
+    try {
+      final fingerprints = entries.map((e) => e.receiverFingerprint).toSet();
+      final fingerprint = fingerprints.length == 1 ? fingerprints.single : null;
+      final target = fingerprint == null || fingerprint.isEmpty
+          ? null : context.read(nearbyDevicesProvider).devices[fingerprint];
+      if (sameDevice && target == null) {
+        _notify('الجهاز السابق غير متاح أو هويته غير محفوظة. اختر الجهاز يدوياً.', 'Previous device unavailable or unverified. Select a device manually.');
+        return;
+      }
+      if (sameDevice && context.read(selectedSendingFilesProvider).isNotEmpty) {
+        _notify('أكمل أو أزل الملفات المحددة في واجهة الإرسال أولاً.', 'Finish or clear the current send selection first.');
+        return;
+      }
+      final files = <CrossFile>[];
+      final seen = <String>{};
+      final unavailable = <String>[];
+      for (final entry in entries) {
+        final path = entry.sourcePath;
+        if (path == null || path.isEmpty) {
+          unavailable.add(entry.fileName);
+          continue;
+        }
+        final file = File(path);
+        try {
+          if (!await file.exists() || await file.length() != entry.fileSize) {
+            unavailable.add(entry.fileName);
+            continue;
+          }
+          final absolute = file.absolute.path;
+          if (seen.add(Platform.isWindows ? absolute.toLowerCase() : absolute)) {
+            files.add(await CrossFileConverters.convertFile(file));
+          }
+        } catch (_) {
+          unavailable.add(entry.fileName);
+        }
+      }
+      if (!mounted) return;
+      if (unavailable.isNotEmpty) {
+        // Never silently send only a subset or a file whose size has changed.
+        await showDialog<void>(context: context, builder: (ctx) => AlertDialog(
+          title: Text(_tr('ملفات غير متاحة أو تغيرت', 'Files missing or changed')),
+          content: SingleChildScrollView(child: Text(unavailable.join('\n'))),
+          actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: Text(_tr('إغلاق', 'Close')))],
+        ));
+        return;
+      }
+      if (files.isEmpty) return;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(sameDevice ? _tr('إعادة الإرسال لنفس الجهاز', 'Resend to same device') : _tr('إضافة الملفات للإرسال', 'Add files to send')),
+          content: Text(sameDevice
+              ? _tr('إرسال ', 'Send ') + files.length.toString() + _tr(' ملفاً إلى ', ' files to ') + target!.alias +
+                '\n' + _tr('سيتم إرسال النسخ الحالية من الملفات.', 'Current file versions will be sent.')
+              : _tr('إضافة ', 'Add ') + files.length.toString() + _tr(' ملفاً إلى قائمة الإرسال؟', ' files to the send selection?')),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(_tr('إلغاء', 'Cancel'))),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(sameDevice ? _tr('إرسال', 'Send') : _tr('إضافة', 'Add'))),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+      if (sameDevice) {
+        final current = context.read(nearbyDevicesProvider).devices[fingerprint];
+        if (current == null || context.read(selectedSendingFilesProvider).isNotEmpty) {
+          _notify('الجهاز غير متاح أو توجد ملفات محددة حالياً.', 'Device unavailable or other files selected.');
+          return;
+        }
+        await context.ref.notifier(sendProvider).startSession(target: current, files: files, background: false);
+      } else {
+        await context.redux(selectedSendingFilesProvider).dispatchAsync(
+          AddFilesAction(files: files, converter: (CrossFile file) async => file),
+        );
+        if (mounted) Navigator.of(context).pop();
+      }
+      if (mounted) setState(() { _selected.clear(); _selectMode = false; });
+    } catch (error) {
+      _notify('تعذر تجهيز الملفات: ' + error.toString(), 'Unable to prepare files: ' + error.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   void _searchChanged() {
@@ -124,7 +264,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
       }
     });
     try {
-      final page = await _service.query(search: _search.text, start: bounds.$1,
+      final page = await _service.query(search: _search.text, receiver: _receiver, start: bounds.$1,
           endExclusive: bounds.$2, after: cursor);
       if (!mounted || generation != _generation) return;
       setState(() {
@@ -231,11 +371,20 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
   }
 
   Future<void> _fileAction(String action, SendHistoryEntry entry) async {
+    if (action == 'same') {
+      await _bulkResend([entry], sameDevice: true);
+      return;
+    }
+    if (action == 'select') {
+      _toggleSelection(entry);
+      return;
+    }
     if (action == 'copy') {
       await Clipboard.setData(ClipboardData(text: entry.fileName));
       return;
     }
     if (action == 'delete') {
+      setState(() => _selected.remove(entry.id));
       await _mutate(() => _service.removeEntry(entry.id));
       return;
     }
@@ -388,16 +537,88 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
               Text(_tr('عرض ', 'Showing ') + _entries.length.toString()),
             ],
           ),
+          Row(
+            children: [
+              const Icon(Icons.devices, size: 18),
+              const SizedBox(width: 8),
+              Expanded(
+                child: DropdownButton<String>(
+                  isExpanded: true,
+                  value: _receiver,
+                  hint: Text(_tr('كل الأجهزة', 'All devices')),
+                  items: [
+                    DropdownMenuItem<String>(value: null, child: Text(_tr('كل الأجهزة', 'All devices'))),
+                    for (final receiver in _receivers)
+                      DropdownMenuItem(value: receiver, child: Text(receiver, overflow: TextOverflow.ellipsis)),
+                  ],
+                  onChanged: (value) {
+                    setState(() => _receiver = value);
+                    unawaited(_load(reset: true));
+                  },
+                ),
+              ),
+              IconButton(tooltip: _tr('تحديد عدة ملفات', 'Select multiple files'),
+                icon: Icon(_selectMode ? Icons.check_box : Icons.checklist),
+                onPressed: () => setState(() {
+                  _selectMode = !_selectMode;
+                  if (!_selectMode) _selected.clear();
+                })),
+            ],
+          ),
+          if (_selectMode)
+            Wrap(
+              spacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(_tr('المحدد: ', 'Selected: ') + _selected.length.toString()),
+                TextButton(onPressed: () => setState(() {
+                  for (final entry in _entries) { _selected[entry.id] = entry; }
+                }), child: Text(_tr('تحديد المعروض', 'Select loaded'))),
+                TextButton(onPressed: () => setState(_selected.clear), child: Text(_tr('إلغاء التحديد', 'Clear selection'))),
+                FilledButton(onPressed: _busy || _selected.isEmpty ? null :
+                  () => _bulkResend(_selected.values.toList(), sameDevice: false),
+                  child: Text(_tr('إعادة إرسال المحدد', 'Resend selected'))),
+                OutlinedButton(onPressed: _busy || _selected.isEmpty ? null :
+                  () => _bulkResend(_selected.values.toList(), sameDevice: true),
+                  child: Text(_tr('لنفس الجهاز', 'Same device'))),
+              ],
+            ),
+          if (_busy) const LinearProgressIndicator(),
           const Divider(),
         ],
       ),
     );
   }
 
+  List<PopupMenuEntry<String>> _fileMenu(SendHistoryEntry entry) => [
+    PopupMenuItem(value: 'folder', enabled: Platform.isWindows, child: Text(_tr('مكان الملف', 'Show in folder'))),
+    PopupMenuItem(value: 'open', child: Text(_tr('فتح الملف', 'Open file'))),
+    PopupMenuItem(value: 'copy', child: Text(_tr('نسخ اسم الملف', 'Copy file name'))),
+    PopupMenuItem(value: 'path', enabled: entry.sourcePath != null, child: Text(_tr('نسخ المسار', 'Copy path'))),
+    PopupMenuItem(value: 'resend', child: Text(_tr('إعادة إرسال', 'Send again'))),
+    PopupMenuItem(value: 'same', child: Text(_tr('إعادة إرسال لنفس الجهاز', 'Resend to same device'))),
+    PopupMenuItem(value: 'select', child: Text(_tr('تحديد الملف', 'Select file'))),
+    PopupMenuItem(value: 'link', child: Text(_tr('تحديد مكان الملف', 'Locate file'))),
+    PopupMenuItem(value: 'delete', child: Text(_tr('حذف من السجل', 'Remove from history'))),
+  ];
+
+  Future<void> _contextMenu(TapDownDetails details, SendHistoryEntry entry) async {
+    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
+    final point = details.globalPosition;
+    final action = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromLTRB(point.dx, point.dy, overlay.size.width - point.dx, overlay.size.height - point.dy),
+      items: _fileMenu(entry),
+    );
+    if (mounted && action != null) await _fileAction(action, entry);
+  }
+
   Widget _tile(SendHistoryEntry entry) {
     final status = entry.succeeded ? _tr('تم الإرسال', 'Sent') : _tr('فشل الإرسال', 'Failed');
     final linked = entry.sourcePath != null && entry.sourcePath!.isNotEmpty;
-    return Card(
+    return GestureDetector(
+      onSecondaryTapDown: (details) => _contextMenu(details, entry),
+      child: Card(
       key: ValueKey(entry.id),
       margin: const EdgeInsets.symmetric(horizontal: 15, vertical: 4),
       child: Padding(
@@ -407,7 +628,8 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
           children: [
             ListTile(
               contentPadding: EdgeInsets.zero,
-              leading: Icon(entry.succeeded ? Icons.check_circle_outline : Icons.error_outline,
+              onTap: _selectMode ? () => _toggleSelection(entry) : null,
+              leading: _selectMode ? Checkbox(value: _selected.containsKey(entry.id), onChanged: (_) => _toggleSelection(entry)) : Icon(entry.succeeded ? Icons.check_circle_outline : Icons.error_outline,
                 color: entry.succeeded ? Colors.green : Theme.of(context).colorScheme.error),
               title: Tooltip(message: entry.fileName,
                 child: Text(entry.fileName, maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -417,12 +639,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
               trailing: PopupMenuButton<String>(
                 tooltip: _tr('خيارات', 'Options'),
                 onSelected: (action) => _fileAction(action, entry),
-                itemBuilder: (_) => [
-                  PopupMenuItem(value: 'copy', child: Text(_tr('نسخ اسم الملف', 'Copy file name'))),
-                  if (linked) PopupMenuItem(value: 'path', child: Text(_tr('نسخ المسار', 'Copy path'))),
-                  PopupMenuItem(value: 'link', child: Text(_tr('تحديد مكان الملف', 'Locate file'))),
-                  PopupMenuItem(value: 'delete', child: Text(_tr('حذف من السجل', 'Remove from history'))),
-                ],
+                itemBuilder: (_) => _fileMenu(entry),
               ),
             ),
             if (linked)
@@ -452,10 +669,32 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
                 TextButton.icon(onPressed: () => _fileAction('resend', entry),
                   icon: const Icon(Icons.refresh, size: 18),
                   label: Text(_tr('إعادة إرسال', 'Send again'))),
+                if (entry.receiverFingerprint != null)
+                  TextButton.icon(onPressed: _busy ? null : () => _fileAction('same', entry),
+                    icon: const Icon(Icons.send, size: 18), label: Text(_tr('لنفس الجهاز', 'Same device'))),
               ],
             ),
           ],
         ),
+      ),
+    ));
+  }
+
+  Widget _groupHeader(_TransferGroup group) {
+    final first = group.entries.first;
+    final expanded = _expandedTransfers.contains(group.key);
+    final all = group.entries.every((e) => _selected.containsKey(e.id));
+    return Card(
+      key: ValueKey(group.key),
+      margin: const EdgeInsets.symmetric(horizontal: 15, vertical: 4),
+      child: ListTile(
+        leading: _selectMode ? Checkbox(value: all, onChanged: (_) => _toggleGroup(group)) : const Icon(Icons.folder_copy_outlined),
+        title: Text(first.receiverAlias + ' · ' + DateFormat.Hm().format(first.timestamp.toLocal())),
+        subtitle: Text(group.entries.length.toString() + _tr(' ملفاً محملاً في هذه العملية', ' loaded files in this transfer')),
+        trailing: Icon(expanded ? Icons.expand_less : Icons.expand_more),
+        onTap: () => setState(() {
+          if (!_expandedTransfers.add(group.key)) _expandedTransfers.remove(group.key);
+        }),
       ),
     );
   }
@@ -464,18 +703,28 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
   Widget build(BuildContext context) {
     // Only fetched pages are grouped; widgets are created lazily by the builder.
     final rows = <Object>[];
-    DateTime? previous;
+    final days = <DateTime, Map<String, _TransferGroup>>{};
     for (final entry in _entries) {
       final day = _day(entry.timestamp);
-      if (day != previous) {
-        rows.add(day);
-        previous = day;
+      final groups = days.putIfAbsent(day, () => {});
+      final key = day.toIso8601String() + ':' + entry.sessionId;
+      groups.putIfAbsent(key, () => _TransferGroup(key)).entries.add(entry);
+    }
+    for (final day in days.entries) {
+      rows.add(day.key);
+      if (_collapsed.contains(day.key)) continue;
+      for (final group in day.value.values) {
+        if (group.entries.length == 1) {
+          rows.add(group.entries.single);
+        } else {
+          rows.add(group);
+          if (_expandedTransfers.contains(group.key)) rows.addAll(group.entries);
+        }
       }
-      if (!_collapsed.contains(day)) rows.add(entry);
     }
     return Scaffold(
       appBar: AppBar(
-        title: Text(_tr('سجل الإرسال', 'Send history') + ' · 1.0.5'),
+        title: Text(_tr('سجل الإرسال', 'Send history') + ' · 1.1.0'),
         actions: [
           IconButton(tooltip: _tr('تحديث', 'Refresh'), icon: const Icon(Icons.refresh),
             onPressed: () => _load(reset: true)),
@@ -528,6 +777,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
               }),
             );
           }
+          if (row is _TransferGroup) return _groupHeader(row);
           return _tile(row as SendHistoryEntry);
         },
       )),
