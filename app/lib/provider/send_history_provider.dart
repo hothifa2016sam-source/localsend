@@ -72,6 +72,11 @@ class SendHistoryService {
     revision.value++;
   });
 
+  Future<void> linkSourcePath(String id, String sourcePath) => _enqueue(() async {
+    await runSendHistoryDatabaseOperation(await _database(), 'link', {'id': id, 'path': sourcePath});
+    revision.value++;
+  });
+
   Future<void> removeEntry(String id) => _enqueue(() async {
     await runSendHistoryDatabaseOperation(await _database(), 'remove', {'id': id});
     revision.value++;
@@ -203,6 +208,9 @@ Object? _executeSql(String path, String action, Map<String, Object?> args) {
         case 'add':
           _upsert(db, args['entries'] as List<SendHistoryEntry>);
           _prune(db, args['days'] as int);
+          break;
+        case 'link':
+          db.execute('UPDATE outgoing_history SET source_path = ? WHERE id = ?', [args['path'], args['id']]);
           break;
         case 'remove':
           db.execute('DELETE FROM outgoing_history WHERE id = ?', [args['id']]);
