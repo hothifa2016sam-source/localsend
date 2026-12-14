@@ -1,93 +1,224 @@
-import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
 
+import 'package:flutter/foundation.dart';
 import 'package:localsend_app/model/persistence/send_history_entry.dart';
 import 'package:localsend_app/provider/persistence_provider.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:refena_flutter/refena_flutter.dart';
+import 'package:sqlite3/sqlite3.dart';
 
-/// Stores outgoing transfer history locally with configurable retention.
-final sendHistoryProvider = ReduxProvider<SendHistoryService, List<SendHistoryEntry>>((ref) {
+final sendHistoryProvider = Provider<SendHistoryService>((ref) {
   return SendHistoryService(ref.read(persistenceProvider));
 });
 
-class SendHistoryService extends ReduxNotifier<List<SendHistoryEntry>> {
+const sendHistoryPageSize = 50;
+
+class SendHistoryResult {
+  final List<SendHistoryEntry> entries;
+  final bool hasMore;
+  const SendHistoryResult(this.entries, this.hasMore);
+}
+
+/// All database operations are serialized, and SQL/legacy decoding run off the
+/// UI isolate. Only the requested page is returned to the UI.
+class SendHistoryService {
   final PersistenceService _persistence;
+  final revision = ValueNotifier<int>(0);
+  Future<void> _tail = Future<void>.value();
+  String? _path;
 
   SendHistoryService(this._persistence);
 
-  @override
-  List<SendHistoryEntry> init() {
-    final stored = _persistence.getSendHistory();
-    final cleaned = _removeExpired(stored);
-    if (cleaned.length != stored.length) {
-      // Clean expired records on startup as well as when new transfers are recorded.
-      unawaited(_persistence.setSendHistory(cleaned));
+  int get retentionDays => _persistence.getSendHistoryRetentionDays();
+
+  Future<T> _enqueue<T>(Future<T> Function() operation) {
+    final next = _tail.then((_) => operation());
+    _tail = next.then<void>((_) {}, onError: (Object error, StackTrace stack) {});
+    return next;
+  }
+
+  Future<String> _database() async {
+    if (_path != null) return _path!;
+    final configured = _persistence.getSendHistoryDatabasePath();
+    final path = configured ?? p.join((await getApplicationSupportDirectory()).path, 'send_history.sqlite3');
+    await _callSql(path, 'init', {'legacy': _persistence.getLegacySendHistoryRaw(), 'days': retentionDays});
+    _path = path;
+    return path;
+  }
+
+  Future<SendHistoryResult> query({
+    String search = '',
+    DateTime? start,
+    DateTime? endExclusive,
+    SendHistoryEntry? after,
+  }) => _enqueue(() async {
+    final result = await _callSql(await _database(), 'query', {
+      'search': search.trim().toLowerCase(),
+      'start': start?.microsecondsSinceEpoch,
+      'end': endExclusive?.microsecondsSinceEpoch,
+      'cursorTime': after?.timestamp.microsecondsSinceEpoch,
+      'cursorId': after?.id,
+      'days': retentionDays,
+    });
+    return result as SendHistoryResult;
+  });
+
+  Future<void> addEntries(List<SendHistoryEntry> entries) => _enqueue(() async {
+    if (entries.isEmpty) return;
+    await _callSql(await _database(), 'add', {'entries': entries, 'days': retentionDays});
+    revision.value++;
+  });
+
+  Future<void> removeEntry(String id) => _enqueue(() async {
+    await _callSql(await _database(), 'remove', {'id': id});
+    revision.value++;
+  });
+
+  Future<void> clear() => _enqueue(() async {
+    await _callSql(await _database(), 'clear', {});
+    revision.value++;
+  });
+
+  Future<void> setRetention(int days) => _enqueue(() async {
+    if (![0, 30, 90].contains(days)) return;
+    final path = await _database();
+    await _persistence.setSendHistoryRetentionDays(days);
+    await _callSql(path, 'prune', {'days': days});
+    revision.value++;
+  });
+}
+
+// Do not capture the service or plugin objects in the isolate closure.
+Future<Object?> _callSql(String path, String action, Map<String, Object?> args) =>
+    Isolate.run(() => _executeSql(path, action, args));
+
+void _transaction(Database db, void Function() work) {
+  db.execute('BEGIN IMMEDIATE');
+  try {
+    work();
+    db.execute('COMMIT');
+  } catch (_) {
+    db.execute('ROLLBACK');
+    rethrow;
+  }
+}
+
+void _upsert(Database db, Iterable<SendHistoryEntry> entries) {
+  final statement = db.prepare('''
+    INSERT INTO outgoing_history(id, file_name, file_size, receiver, sent_at, succeeded, source_path, search_text)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET file_name=excluded.file_name,
+      file_size=excluded.file_size, receiver=excluded.receiver,
+      sent_at=excluded.sent_at, succeeded=excluded.succeeded,
+      source_path=COALESCE(excluded.source_path, outgoing_history.source_path),
+      search_text=excluded.search_text
+  ''');
+  try {
+    for (final e in entries) {
+      statement.execute([e.id, e.fileName, e.fileSize, e.receiverAlias,
+        e.timestamp.microsecondsSinceEpoch, e.succeeded ? 1 : 0,
+        e.sourcePath, (e.fileName + '\n' + e.receiverAlias).toLowerCase()]);
     }
-    return cleaned;
-  }
-
-  List<SendHistoryEntry> _removeExpired(Iterable<SendHistoryEntry> entries) {
-    final days = _persistence.getSendHistoryRetentionDays();
-    final cutoff = days == 0 ? null : DateTime.now().toUtc().subtract(Duration(days: days));
-    final result = entries.where((entry) => cutoff == null || !entry.timestamp.isBefore(cutoff)).toList()
-      ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
-    return result;
+  } finally {
+    statement.dispose();
   }
 }
 
-/// Adds or updates the history records for files in a completed send session.
-class AddSendHistoryEntriesAction extends AsyncReduxAction<SendHistoryService, List<SendHistoryEntry>> {
-  final List<SendHistoryEntry> entries;
-
-  AddSendHistoryEntriesAction(this.entries);
-
-  @override
-  Future<List<SendHistoryEntry>> reduce() async {
-    final byId = <String, SendHistoryEntry>{
-      for (final entry in state) entry.id: entry,
-      for (final entry in entries) entry.id: entry,
-    };
-    final days = notifier._persistence.getSendHistoryRetentionDays();
-    final cutoff = days == 0 ? null : DateTime.now().toUtc().subtract(Duration(days: days));
-    final updated = byId.values.where((entry) => cutoff == null || !entry.timestamp.isBefore(cutoff)).toList()
-      ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
-    await notifier._persistence.setSendHistory(updated);
-    return updated;
+void _prune(Database db, int days) {
+  if (days > 0) {
+    db.execute('DELETE FROM outgoing_history WHERE sent_at < ?',
+        [DateTime.now().toUtc().subtract(Duration(days: days)).microsecondsSinceEpoch]);
   }
 }
 
-class RemoveSendHistoryEntryAction extends AsyncReduxAction<SendHistoryService, List<SendHistoryEntry>> {
-  final String entryId;
-
-  RemoveSendHistoryEntryAction(this.entryId);
-
-  @override
-  Future<List<SendHistoryEntry>> reduce() async {
-    final updated = state.where((entry) => entry.id != entryId).toList();
-    await notifier._persistence.setSendHistory(updated);
-    return updated;
-  }
-}
-
-class RemoveAllSendHistoryEntriesAction extends AsyncReduxAction<SendHistoryService, List<SendHistoryEntry>> {
-  @override
-  Future<List<SendHistoryEntry>> reduce() async {
-    await notifier._persistence.setSendHistory([]);
-    return [];
-  }
-}
-
-/// Updates retention and immediately removes records older than the new limit.
-class SetSendHistoryRetentionAction extends AsyncReduxAction<SendHistoryService, List<SendHistoryEntry>> {
-  final int days;
-
-  SetSendHistoryRetentionAction(this.days);
-
-  @override
-  Future<List<SendHistoryEntry>> reduce() async {
-    if (![0, 30, 90].contains(days)) return state;
-    await notifier._persistence.setSendHistoryRetentionDays(days);
-    final updated = notifier._removeExpired(state);
-    await notifier._persistence.setSendHistory(updated);
-    return updated;
+Object? _executeSql(String path, String action, Map<String, Object?> args) {
+  Directory(p.dirname(path)).createSync(recursive: true);
+  final db = sqlite3.open(path);
+  try {
+    db.execute('PRAGMA busy_timeout=5000');
+    if (action == 'init') {
+      db.execute('PRAGMA journal_mode=WAL');
+      _transaction(db, () {
+        db.execute('''
+          CREATE TABLE IF NOT EXISTS outgoing_history (
+            id TEXT PRIMARY KEY, file_name TEXT NOT NULL, file_size INTEGER NOT NULL,
+            receiver TEXT NOT NULL, sent_at INTEGER NOT NULL, succeeded INTEGER NOT NULL,
+            source_path TEXT, search_text TEXT NOT NULL
+          )
+        ''');
+        db.execute('CREATE INDEX IF NOT EXISTS outgoing_history_date ON outgoing_history(sent_at DESC, id DESC)');
+        db.execute('CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY)');
+        if (db.select("SELECT key FROM history_meta WHERE key='legacy_imported'").isEmpty) {
+          final legacy = args['legacy'] as List<String>;
+          _upsert(db, legacy.map((raw) => SendHistoryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>)));
+          db.execute("INSERT INTO history_meta(key) VALUES ('legacy_imported')");
+        }
+        _prune(db, args['days'] as int);
+      });
+      return null;
+    }
+    if (action == 'query') {
+      final conditions = <String>[];
+      final parameters = <Object?>[];
+      final days = args['days'] as int;
+      if (days > 0) {
+        conditions.add('sent_at >= ?');
+        parameters.add(DateTime.now().toUtc().subtract(Duration(days: days)).microsecondsSinceEpoch);
+      }
+      if (args['start'] != null) {
+        conditions.add('sent_at >= ?');
+        parameters.add(args['start']);
+      }
+      if (args['end'] != null) {
+        conditions.add('sent_at < ?');
+        parameters.add(args['end']);
+      }
+      if ((args['search'] as String).isNotEmpty) {
+        conditions.add('instr(search_text, ?) > 0');
+        parameters.add(args['search']);
+      }
+      if (args['cursorTime'] != null) {
+        conditions.add('(sent_at < ? OR (sent_at = ? AND id < ?))');
+        parameters.addAll([args['cursorTime'], args['cursorTime'], args['cursorId']]);
+      }
+      final where = conditions.isEmpty ? '' : ' WHERE ' + conditions.join(' AND ');
+      final rows = db.select('SELECT * FROM outgoing_history' + where +
+          ' ORDER BY sent_at DESC, id DESC LIMIT ?', [...parameters, sendHistoryPageSize + 1]);
+      final entries = rows.take(sendHistoryPageSize).map((row) => SendHistoryEntry(
+        id: row['id'] as String,
+        fileName: row['file_name'] as String,
+        fileSize: row['file_size'] as int,
+        receiverAlias: row['receiver'] as String,
+        timestamp: DateTime.fromMicrosecondsSinceEpoch(row['sent_at'] as int, isUtc: true),
+        succeeded: row['succeeded'] == 1,
+        sourcePath: row['source_path'] as String?,
+      )).toList();
+      return SendHistoryResult(entries, rows.length > sendHistoryPageSize);
+    }
+    _transaction(db, () {
+      switch (action) {
+        case 'add':
+          _upsert(db, args['entries'] as List<SendHistoryEntry>);
+          _prune(db, args['days'] as int);
+          break;
+        case 'remove':
+          db.execute('DELETE FROM outgoing_history WHERE id = ?', [args['id']]);
+          break;
+        case 'clear':
+          db.execute('DELETE FROM outgoing_history');
+          break;
+        case 'prune':
+          _prune(db, args['days'] as int);
+          break;
+        default:
+          throw ArgumentError.value(action);
+      }
+    });
+    return null;
+  } finally {
+    db.dispose();
   }
 }
