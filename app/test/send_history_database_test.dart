@@ -1,0 +1,56 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:localsend_app/model/persistence/send_history_entry.dart';
+import 'package:localsend_app/provider/send_history_provider.dart';
+import 'package:path/path.dart' as p;
+
+void main() {
+  test('legacy import, keyset pagination, date and receiver search, durable clear', () async {
+    final dir = await Directory.systemTemp.createTemp('localsend-history-test');
+    addTearDown(() => dir.delete(recursive: true));
+    final path = p.join(dir.path, 'history.sqlite3');
+    final timestamp = DateTime.utc(2026, 12, 14, 9);
+    final entries = List.generate(125, (i) => SendHistoryEntry(
+      id: i.toString().padLeft(4, '0'), fileName: 'File $i.pdf',
+      fileSize: 100, receiverAlias: i == 0 ? 'جهاز الطباعة' : 'Printer',
+      timestamp: timestamp, succeeded: true,
+    ));
+    final legacy = entries.map((e) => jsonEncode(e.toJson())).toList();
+    Future<Object?> operation(String action, Map<String, Object?> args) =>
+      runSendHistoryDatabaseOperation(path, action, args);
+    Future<SendHistoryResult> query({String search = '', int? start, int? end, SendHistoryEntry? after}) async =>
+      (await operation('query', {
+        'search': search.toLowerCase(), 'start': start, 'end': end,
+        'cursorTime': after?.timestamp.microsecondsSinceEpoch, 'cursorId': after?.id, 'days': 0,
+      })) as SendHistoryResult;
+
+    await operation('init', {'legacy': legacy, 'days': 0});
+    final first = await query();
+    final second = await query(after: first.entries.last);
+    final third = await query(after: second.entries.last);
+    expect(first.entries.length, 50);
+    expect(second.entries.length, 50);
+    expect(third.entries.length, 25);
+    expect(first.hasMore, isTrue);
+    expect(third.hasMore, isFalse);
+    expect([...first.entries, ...second.entries, ...third.entries].map((e) => e.id).toSet().length, 125);
+    expect((await query(search: 'جهاز')).entries.single.id, '0000');
+    expect((await query(search: 'FILE 124')).entries.single.id, '0124');
+    expect((await query(start: timestamp.microsecondsSinceEpoch)).entries.length, 50);
+    expect((await query(end: timestamp.microsecondsSinceEpoch)).entries, isEmpty);
+    final newEntry = SendHistoryEntry(id: 'new', fileName: 'New.pdf', fileSize: 123,
+      receiverAlias: 'Printer', timestamp: timestamp.add(const Duration(days: 1)),
+      succeeded: true, sourcePath: 'C:/New.pdf');
+    await operation('add', {'entries': [newEntry], 'days': 0});
+    await operation('add', {'entries': [newEntry], 'days': 0});
+    expect((await query()).entries.first.sourcePath, 'C:/New.pdf');
+    expect((await query(search: 'New.pdf')).entries.length, 1);
+    await operation('remove', {'id': 'new'});
+    expect((await query(search: 'New.pdf')).entries, isEmpty);
+    await operation('clear', {});
+    await operation('init', {'legacy': legacy, 'days': 0});
+    expect((await query()).entries, isEmpty, reason: 'Do not resurrect deleted legacy history');
+  });
+}
