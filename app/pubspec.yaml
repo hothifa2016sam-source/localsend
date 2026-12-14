@@ -58,6 +58,7 @@ dependencies:
   share_handler: 0.0.22
   shared_preferences: 2.5.5
   shared_preferences_platform_interface: any
+  sqlite3: ^3.3.4
   slang: 4.19.0
   slang_flutter: 4.19.0
   system_date_time_format: ^1.4.0
