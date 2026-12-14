@@ -526,13 +526,16 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
           receiverAlias: sessionState.target.alias,
           timestamp: timestamp,
           succeeded: status == FileStatus.finished,
+          sourcePath: sendingFile.path,
         ),
       );
     }
 
     if (entries.isNotEmpty) {
       unawaited(
-        ref.redux(sendHistoryProvider).dispatchAsync(AddSendHistoryEntriesAction(entries)),
+        ref.read(sendHistoryProvider).addEntries(entries).catchError((Object error, StackTrace stack) {
+          _logger.warning('Could not save outgoing history', error, stack);
+        }),
       );
     }
   }
