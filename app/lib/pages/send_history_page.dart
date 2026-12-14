@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:file_selector/file_selector.dart' as fs;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -14,7 +15,7 @@ import 'package:localsend_isolates/util/file_size_helper.dart';
 import 'package:open_file/open_file.dart';
 import 'package:refena_flutter/refena_flutter.dart';
 
-enum _DateFilter { all, today, yesterday, lastSeven, lastThirty, custom }
+enum _DateFilter { all, today, yesterday, lastSeven, lastThirty, single, custom }
 
 class SendHistoryPage extends StatefulWidget {
   const SendHistoryPage({super.key});
@@ -103,7 +104,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
       _DateFilter.yesterday => (_shift(today, -1), today),
       _DateFilter.lastSeven => (_shift(today, -6), tomorrow),
       _DateFilter.lastThirty => (_shift(today, -29), tomorrow),
-      _DateFilter.custom => (_custom?.start, _custom == null ? null : _shift(_custom!.end, 1)),
+      _DateFilter.single || _DateFilter.custom => (_custom?.start, _custom == null ? null : _shift(_custom!.end, 1)),
     };
   }
 
@@ -141,7 +142,15 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
 
   Future<void> _setFilter(_DateFilter? value) async {
     if (value == null) return;
-    if (value == _DateFilter.custom) {
+    if (value == _DateFilter.single) {
+      final today = _day(DateTime.now());
+      final picked = await showDatePicker(
+        context: context, firstDate: DateTime(1970), lastDate: _shift(today, 365),
+        initialDate: _custom?.start ?? today,
+      );
+      if (picked == null || !mounted) return;
+      _custom = DateTimeRange(start: picked, end: picked);
+    } else if (value == _DateFilter.custom) {
       final today = _day(DateTime.now());
       final picked = await showDateRangePicker(
         context: context, firstDate: DateTime(1970), lastDate: _shift(today, 365),
@@ -201,6 +210,25 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
     return DateFormat.yMMMMd(_ar ? 'ar' : 'en').format(day);
   }
 
+  void _notify(String ar, String en) {
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(_tr(ar, en))));
+  }
+
+  Future<String?> _linkFile(SendHistoryEntry entry) async {
+    final picked = await fs.openFile(confirmButtonText: _tr('ربط الملف بالسجل', 'Link file'));
+    if (picked == null || !mounted) return null;
+    final expectedName = entry.fileName.replaceAll('\\', '/').split('/').last;
+    final actualSize = await picked.length();
+    if (!mounted) return null;
+    if (picked.name.toLowerCase() != expectedName.toLowerCase() || actualSize != entry.fileSize) {
+      _notify('اسم الملف أو حجمه لا يطابق السجل. اختر الملف الأصلي.', 'The file name or size does not match. Choose the original file.');
+      return null;
+    }
+    await _service.linkSourcePath(entry.id, picked.path);
+    if (mounted) _notify('تم ربط مكان الملف بالسجل.', 'File location linked to history.');
+    return picked.path;
+  }
+
   Future<void> _fileAction(String action, SendHistoryEntry entry) async {
     if (action == 'copy') {
       await Clipboard.setData(ClipboardData(text: entry.fileName));
@@ -210,25 +238,48 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
       await _mutate(() => _service.removeEntry(entry.id));
       return;
     }
-    final path = entry.sourcePath;
-    if (path == null) return;
-    if (action == 'path') {
-      await Clipboard.setData(ClipboardData(text: path));
-      return;
-    }
     try {
-      final file = File(path);
-      if (!await file.exists()) {
-        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(_tr('الملف لم يعد موجوداً في مساره الأصلي.', 'The original file is no longer at this path.')),
-        ));
+      if (action == 'link') {
+        await _linkFile(entry);
         return;
+      }
+      var path = entry.sourcePath;
+      if (path == null || path.isEmpty) {
+        // Old history entries contain no original path; never guess or scan the disk.
+        path = await _linkFile(entry);
+        if (path == null || !mounted) return;
+      }
+      if (action == 'path') {
+        await Clipboard.setData(ClipboardData(text: path));
+        return;
+      }
+      var file = File(path);
+      if (!await file.exists()) {
+        if (!mounted) return;
+        final locate = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: Text(_tr('الملف غير موجود في مساره', 'File no longer at its original path')),
+            content: Text(_tr('هل تريد تحديد موقع الملف الجديد؟', 'Would you like to locate the file again?')),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: Text(_tr('إلغاء', 'Cancel'))),
+              TextButton(onPressed: () => Navigator.pop(dialogContext, true), child: Text(_tr('تحديد الملف', 'Locate file'))),
+            ],
+          ),
+        );
+        if (locate != true || !mounted) return;
+        path = await _linkFile(entry);
+        if (path == null || !mounted) return;
+        file = File(path);
       }
       if (!mounted) return;
       if (action == 'open') {
-        await OpenFile.open(path);
+        final result = await OpenFile.open(path);
+        if (result.type != ResultType.done) {
+          _notify('تعذر فتح الملف: ' + result.message, 'Unable to open file: ' + result.message);
+        }
       } else if (action == 'folder' && Platform.isWindows) {
-        await Process.start('explorer.exe', [file.parent.path]);
+        await Process.start('explorer.exe', ['/select,' + path]);
       } else if (action == 'resend') {
         // Add to the normal selection rather than silently sending to a device.
         await context.redux(selectedSendingFilesProvider).dispatchAsync(
@@ -263,22 +314,46 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
           ),
           const SizedBox(height: 8),
           Wrap(
-            spacing: 12,
+            spacing: 6,
             runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              DropdownButton<_DateFilter>(
-                value: _filter, onChanged: _setFilter,
-                items: [
-                  DropdownMenuItem(value: _DateFilter.all, child: Text(_tr('كل التواريخ', 'All dates'))),
-                  DropdownMenuItem(value: _DateFilter.today, child: Text(_tr('اليوم', 'Today'))),
-                  DropdownMenuItem(value: _DateFilter.yesterday, child: Text(_tr('أمس', 'Yesterday'))),
-                  DropdownMenuItem(value: _DateFilter.lastSeven, child: Text(_tr('آخر 7 أيام', 'Last 7 days'))),
-                  DropdownMenuItem(value: _DateFilter.lastThirty, child: Text(_tr('آخر 30 يوماً', 'Last 30 days'))),
-                  DropdownMenuItem(value: _DateFilter.custom, child: Text(_tr('تحديد تاريخ أو فترة', 'Custom date range'))),
-                ],
+              for (final (filter, ar, en) in [
+                (_DateFilter.all, 'الكل', 'All'),
+                (_DateFilter.today, 'اليوم', 'Today'),
+                (_DateFilter.yesterday, 'أمس', 'Yesterday'),
+                (_DateFilter.lastSeven, 'آخر 7 أيام', 'Last 7 days'),
+                (_DateFilter.lastThirty, 'آخر 30 يوماً', 'Last 30 days'),
+              ])
+                ChoiceChip(
+                  label: Text(_tr(ar, en)),
+                  selected: _filter == filter,
+                  onSelected: (_) => _setFilter(filter),
+                ),
+              FilterChip(
+                avatar: const Icon(Icons.calendar_today_outlined, size: 16),
+                label: Text(_tr('اختر تاريخاً', 'Pick a date')),
+                selected: _filter == _DateFilter.single,
+                onSelected: (_) => _setFilter(_DateFilter.single),
               ),
+              FilterChip(
+                avatar: const Icon(Icons.date_range_outlined, size: 16),
+                label: Text(_tr('من تاريخ – إلى تاريخ', 'Date range')),
+                selected: _filter == _DateFilter.custom,
+                onSelected: (_) => _setFilter(_DateFilter.custom),
+              ),
+            ],
+          ),
+          if ((_filter == _DateFilter.custom || _filter == _DateFilter.single) && _custom != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(_filter == _DateFilter.single
+                  ? DateFormat.yMd().format(_custom!.start)
+                  : DateFormat.yMd().format(_custom!.start) + ' – ' + DateFormat.yMd().format(_custom!.end)),
+            ),
+          Row(
+            children: [
               Text(_tr('حفظ السجل:', 'Keep history:')),
+              const SizedBox(width: 8),
               DropdownButton<int>(
                 value: _service.retentionDays, onChanged: _setRetention,
                 items: [
@@ -287,10 +362,11 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
                   DropdownMenuItem(value: 0, child: Text(_tr('دائماً', 'Forever'))),
                 ],
               ),
+              const Spacer(),
+              Text(_tr('عرض ', 'Showing ') + _entries.length.toString()),
             ],
           ),
-          if (_filter == _DateFilter.custom && _custom != null)
-            Text(DateFormat.yMd().format(_custom!.start) + ' – ' + DateFormat.yMd().format(_custom!.end)),
+          const Divider(),
         ],
       ),
     );
@@ -298,29 +374,58 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
 
   Widget _tile(SendHistoryEntry entry) {
     final status = entry.succeeded ? _tr('تم الإرسال', 'Sent') : _tr('فشل الإرسال', 'Failed');
+    final linked = entry.sourcePath != null && entry.sourcePath!.isNotEmpty;
     return Card(
       key: ValueKey(entry.id),
-      margin: const EdgeInsets.symmetric(horizontal: 15, vertical: 5),
-      child: ListTile(
-        leading: Icon(entry.succeeded ? Icons.check_circle_outline : Icons.error_outline,
-          color: entry.succeeded ? Colors.green : Theme.of(context).colorScheme.error),
-        title: Text(entry.fileName, maxLines: 1, overflow: TextOverflow.ellipsis),
-        subtitle: Text(DateFormat.Hm().format(entry.timestamp.toLocal()) + ' · ' +
-            entry.fileSize.asReadableFileSize + '\n' + entry.receiverAlias + ' · ' + status,
-            maxLines: 2, overflow: TextOverflow.ellipsis),
-        trailing: PopupMenuButton<String>(
-          tooltip: _tr('خيارات', 'Options'),
-          onSelected: (action) => _fileAction(action, entry),
-          itemBuilder: (_) => [
-            PopupMenuItem(value: 'copy', child: Text(_tr('نسخ اسم الملف', 'Copy file name'))),
-            if (entry.sourcePath != null && entry.sourcePath!.isNotEmpty) ...[
-              PopupMenuItem(value: 'path', child: Text(_tr('نسخ المسار', 'Copy path'))),
-              PopupMenuItem(value: 'open', child: Text(_tr('فتح الملف', 'Open file'))),
-              if (Platform.isWindows)
-                PopupMenuItem(value: 'folder', child: Text(_tr('فتح المجلد', 'Open folder'))),
-              PopupMenuItem(value: 'resend', child: Text(_tr('إعادة تحديده للإرسال', 'Select again to send'))),
-            ],
-            PopupMenuItem(value: 'delete', child: Text(_tr('حذف من السجل', 'Remove from history'))),
+      margin: const EdgeInsets.symmetric(horizontal: 15, vertical: 4),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 4, 10, 5),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(entry.succeeded ? Icons.check_circle_outline : Icons.error_outline,
+                color: entry.succeeded ? Colors.green : Theme.of(context).colorScheme.error),
+              title: Tooltip(message: entry.fileName,
+                child: Text(entry.fileName, maxLines: 1, overflow: TextOverflow.ellipsis)),
+              subtitle: Text(DateFormat.Hm().format(entry.timestamp.toLocal()) + ' · ' +
+                  entry.fileSize.asReadableFileSize + '\n' + entry.receiverAlias + ' · ' + status,
+                  maxLines: 2, overflow: TextOverflow.ellipsis),
+              trailing: PopupMenuButton<String>(
+                tooltip: _tr('خيارات', 'Options'),
+                onSelected: (action) => _fileAction(action, entry),
+                itemBuilder: (_) => [
+                  PopupMenuItem(value: 'copy', child: Text(_tr('نسخ اسم الملف', 'Copy file name'))),
+                  if (linked) PopupMenuItem(value: 'path', child: Text(_tr('نسخ المسار', 'Copy path'))),
+                  PopupMenuItem(value: 'link', child: Text(_tr('تحديد مكان الملف', 'Locate file'))),
+                  PopupMenuItem(value: 'delete', child: Text(_tr('حذف من السجل', 'Remove from history'))),
+                ],
+              ),
+            ),
+            if (!linked)
+              Text(_tr('مسار الملف غير محفوظ — حدد مكانه مرة واحدة.', 'File path not saved — locate it once.'),
+                  style: Theme.of(context).textTheme.bodySmall),
+            Wrap(
+              spacing: 4,
+              runSpacing: 2,
+              children: [
+                if (!linked)
+                  TextButton.icon(onPressed: () => _fileAction('link', entry),
+                    icon: const Icon(Icons.add_link, size: 18),
+                    label: Text(_tr('تحديد مكان الملف', 'Locate file'))),
+                if (Platform.isWindows)
+                  TextButton.icon(onPressed: () => _fileAction('folder', entry),
+                    icon: const Icon(Icons.folder_open, size: 18),
+                    label: Text(_tr('مكان الملف', 'Show in folder'))),
+                TextButton.icon(onPressed: () => _fileAction('open', entry),
+                  icon: const Icon(Icons.open_in_new, size: 18),
+                  label: Text(_tr('فتح الملف', 'Open file'))),
+                TextButton.icon(onPressed: () => _fileAction('resend', entry),
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: Text(_tr('إعادة إرسال', 'Send again'))),
+              ],
+            ),
           ],
         ),
       ),
@@ -350,13 +455,20 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
             onPressed: _clear),
         ],
       ),
-      body: ResponsiveListView.builder(
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 780),
+          child: Column(
+            children: [
+              _controls(),
+              Expanded(child: ResponsiveListView.builder(
+        maxWidth: 780,
         controller: _scroll,
-        padding: const EdgeInsets.symmetric(vertical: 12),
-        itemCount: rows.length + 2,
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        tabletPadding: const EdgeInsets.symmetric(vertical: 4),
+        itemCount: rows.length + 1,
         itemBuilder: (context, index) {
-          if (index == 0) return _controls();
-          if (index == rows.length + 1) {
+          if (index == rows.length) {
             if (_loading) return const Padding(
               padding: EdgeInsets.all(24), child: Center(child: CircularProgressIndicator()));
             if (_error != null) return Padding(
@@ -374,7 +486,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
               child: Center(child: Text(_tr('لا توجد ملفات مطابقة', 'No matching files'))));
             return const SizedBox(height: 12);
           }
-          final row = rows[index - 1];
+          final row = rows[index];
           if (row is DateTime) {
             return ListTile(
               key: ValueKey(row),
@@ -388,6 +500,10 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
           }
           return _tile(row as SendHistoryEntry);
         },
+      )),
+            ],
+          ),
+        ),
       ),
     );
   }
