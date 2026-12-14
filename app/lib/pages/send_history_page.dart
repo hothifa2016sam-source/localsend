@@ -9,6 +9,7 @@ import 'package:localsend_app/model/persistence/send_history_entry.dart';
 import 'package:localsend_app/provider/send_history_provider.dart';
 import 'package:localsend_app/provider/selection/selected_sending_files_provider.dart';
 import 'package:localsend_app/util/native/cross_file_converters.dart';
+import 'package:localsend_app/util/native/windows_file_tools.dart';
 import 'package:localsend_app/widget/dialogs/history_clear_dialog.dart';
 import 'package:localsend_app/widget/responsive_list_view.dart';
 import 'package:localsend_isolates/util/file_size_helper.dart';
@@ -279,7 +280,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
           _notify('تعذر فتح الملف: ' + result.message.toString(), 'Unable to open file: ' + result.message.toString());
         }
       } else if (action == 'folder' && Platform.isWindows) {
-        await Process.start('explorer.exe', ['/select,' + path]);
+        await revealWindowsFile(file.absolute.path);
       } else if (action == 'resend') {
         // Add to the normal selection rather than silently sending to a device.
         await context.redux(selectedSendingFilesProvider).dispatchAsync(
@@ -403,6 +404,12 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
                 ],
               ),
             ),
+            if (linked)
+              Tooltip(
+                message: entry.sourcePath!,
+                child: Text(entry.sourcePath!, maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall),
+              ),
             if (!linked)
               Text(_tr('مسار الملف غير محفوظ — حدد مكانه مرة واحدة.', 'File path not saved — locate it once.'),
                   style: Theme.of(context).textTheme.bodySmall),
