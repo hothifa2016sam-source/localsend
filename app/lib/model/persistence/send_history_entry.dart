@@ -5,6 +5,7 @@ class SendHistoryEntry {
   final String receiverAlias;
   final DateTime timestamp;
   final bool succeeded;
+  final String? sourcePath;
 
   const SendHistoryEntry({
     required this.id,
@@ -13,6 +14,7 @@ class SendHistoryEntry {
     required this.receiverAlias,
     required this.timestamp,
     required this.succeeded,
+    this.sourcePath,
   });
 
   factory SendHistoryEntry.fromJson(Map<String, dynamic> json) {
@@ -23,6 +25,7 @@ class SendHistoryEntry {
       receiverAlias: json['receiverAlias'] as String? ?? '',
       timestamp: DateTime.parse(json['timestamp'] as String).toUtc(),
       succeeded: json['succeeded'] as bool? ?? false,
+      sourcePath: json['sourcePath'] as String?,
     );
   }
 
@@ -33,5 +36,6 @@ class SendHistoryEntry {
         'receiverAlias': receiverAlias,
         'timestamp': timestamp.toUtc().toIso8601String(),
         'succeeded': succeeded,
+        'sourcePath': sourcePath,
       };
 }
