@@ -527,6 +527,7 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
           timestamp: timestamp,
           succeeded: status == FileStatus.finished,
           sourcePath: sendingFile.path,
+          receiverFingerprint: sessionState.target.fingerprint,
         ),
       );
     }
