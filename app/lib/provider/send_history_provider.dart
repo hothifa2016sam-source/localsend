@@ -44,7 +44,7 @@ class SendHistoryService {
     if (_path != null) return _path!;
     final configured = _persistence.getSendHistoryDatabasePath();
     final path = configured ?? p.join((await getApplicationSupportDirectory()).path, 'send_history.sqlite3');
-    await _callSql(path, 'init', {'legacy': _persistence.getLegacySendHistoryRaw(), 'days': retentionDays});
+    await runSendHistoryDatabaseOperation(path, 'init', {'legacy': _persistence.getLegacySendHistoryRaw(), 'days': retentionDays});
     _path = path;
     return path;
   }
@@ -55,7 +55,7 @@ class SendHistoryService {
     DateTime? endExclusive,
     SendHistoryEntry? after,
   }) => _enqueue(() async {
-    final result = await _callSql(await _database(), 'query', {
+    final result = await runSendHistoryDatabaseOperation(await _database(), 'query', {
       'search': search.trim().toLowerCase(),
       'start': start?.microsecondsSinceEpoch,
       'end': endExclusive?.microsecondsSinceEpoch,
@@ -68,17 +68,17 @@ class SendHistoryService {
 
   Future<void> addEntries(List<SendHistoryEntry> entries) => _enqueue(() async {
     if (entries.isEmpty) return;
-    await _callSql(await _database(), 'add', {'entries': entries, 'days': retentionDays});
+    await runSendHistoryDatabaseOperation(await _database(), 'add', {'entries': entries, 'days': retentionDays});
     revision.value++;
   });
 
   Future<void> removeEntry(String id) => _enqueue(() async {
-    await _callSql(await _database(), 'remove', {'id': id});
+    await runSendHistoryDatabaseOperation(await _database(), 'remove', {'id': id});
     revision.value++;
   });
 
   Future<void> clear() => _enqueue(() async {
-    await _callSql(await _database(), 'clear', {});
+    await runSendHistoryDatabaseOperation(await _database(), 'clear', {});
     revision.value++;
   });
 
@@ -86,13 +86,13 @@ class SendHistoryService {
     if (![0, 30, 90].contains(days)) return;
     final path = await _database();
     await _persistence.setSendHistoryRetentionDays(days);
-    await _callSql(path, 'prune', {'days': days});
+    await runSendHistoryDatabaseOperation(path, 'prune', {'days': days});
     revision.value++;
   });
 }
 
 // Do not capture the service or plugin objects in the isolate closure.
-Future<Object?> _callSql(String path, String action, Map<String, Object?> args) =>
+Future<Object?> runSendHistoryDatabaseOperation(String path, String action, Map<String, Object?> args) =>
     Isolate.run(() => _executeSql(path, action, args));
 
 void _transaction(Database db, void Function() work) {
