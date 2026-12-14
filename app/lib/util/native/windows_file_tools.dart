@@ -17,6 +17,24 @@ Future<List<String>> readWindowsClipboardFilePaths() async {
   }
 }
 
+/// The established pasteboard plugin remains the primary reader. The native
+/// reader is optional, so an unavailable channel cannot break normal paste.
+Future<List<String>> readClipboardPathsWithFallback({
+  required Future<List<String>> Function() primary,
+  required Future<List<String>> Function() secondary,
+  required void Function(Object, StackTrace) onError,
+}) async {
+  for (final read in [primary, secondary]) {
+    try {
+      final paths = await read();
+      if (paths.isNotEmpty) return paths;
+    } catch (error, stack) {
+      onError(error, stack);
+    }
+  }
+  return const [];
+}
+
 /// Returns true if Explorer selected the file, false if the fallback only
 /// opened the verified parent folder.
 Future<bool> revealWindowsFile(String path) async {
