@@ -276,7 +276,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
       if (action == 'open') {
         final result = await OpenFile.open(path);
         if (result.type != ResultType.done) {
-          _notify('تعذر فتح الملف: ' + result.message, 'Unable to open file: ' + result.message);
+          _notify('تعذر فتح الملف: ' + result.message.toString(), 'Unable to open file: ' + result.message.toString());
         }
       } else if (action == 'folder' && Platform.isWindows) {
         await Process.start('explorer.exe', ['/select,' + path]);
@@ -492,6 +492,8 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
               key: ValueKey(row),
               leading: const Icon(Icons.calendar_today_outlined),
               title: Text(_dateLabel(row), style: Theme.of(context).textTheme.titleSmall),
+              subtitle: row == _day(DateTime.now()) || row == _shift(_day(DateTime.now()), -1)
+                  ? Text(DateFormat.yMd().format(row)) : null,
               trailing: Icon(_collapsed.contains(row) ? Icons.expand_more : Icons.expand_less),
               onTap: () => setState(() {
                 if (!_collapsed.add(row)) _collapsed.remove(row);
