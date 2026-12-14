@@ -121,6 +121,37 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
     });
   }
 
+  Future<void> _selectWholeTransfer(_TransferGroup group) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final first = group.entries.first;
+      final day = _day(first.timestamp);
+      final entries = await _service.transferEntries(first.sessionId, day, _shift(day, 1));
+      if (!mounted) return;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(_tr('تحديد العملية كاملة', 'Select entire transfer')),
+          content: Text(_tr('تحديد جميع ملفات هذه العملية، حتى غير المعروضة بسبب الفلتر: ', 'Select every file in this transfer, including filtered-out files: ') + entries.length.toString()),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(_tr('إلغاء', 'Cancel'))),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(_tr('تحديد', 'Select'))),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+      setState(() {
+        _selectMode = true;
+        for (final entry in entries) { _selected[entry.id] = entry; }
+      });
+    } catch (error) {
+      _notify('تعذر تحديد العملية: ' + error.toString(), 'Could not select transfer: ' + error.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _bulkResend(List<SendHistoryEntry> entries, {required bool sameDevice}) async {
     if (_busy || entries.isEmpty) return;
     setState(() => _busy = true);
@@ -215,6 +246,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
       _loading = true;
       _hasMore = false;
       _entries.clear();
+      _selected.clear();
       _error = null;
     });
     _debounce = Timer(const Duration(milliseconds: 250), () {
@@ -302,7 +334,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
     }
     if (!mounted) return;
     _debounce?.cancel();
-    setState(() => _filter = value);
+    setState(() { _filter = value; _selected.clear(); });
     await _load(reset: true);
   }
 
@@ -336,12 +368,16 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
       );
       if (confirmed != true || !mounted) return;
     }
+    if (mounted) setState(() => _selected.clear());
     await _mutate(() => _service.setRetention(value));
   }
 
   Future<void> _clear() async {
     final confirmed = await showDialog<bool>(context: context, builder: (_) => const HistoryClearDialog());
-    if (mounted && confirmed == true) await _mutate(_service.clear);
+    if (mounted && confirmed == true) {
+      setState(() => _selected.clear());
+      await _mutate(_service.clear);
+    }
   }
 
   String _dateLabel(DateTime day) {
@@ -552,7 +588,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
                       DropdownMenuItem(value: receiver, child: Text(receiver, overflow: TextOverflow.ellipsis)),
                   ],
                   onChanged: (value) {
-                    setState(() => _receiver = value);
+                    setState(() { _receiver = value; _selected.clear(); });
                     unawaited(_load(reset: true));
                   },
                 ),
@@ -607,7 +643,7 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
     final point = details.globalPosition;
     final action = await showMenu<String>(
       context: context,
-      position: RelativeRect.fromLTRB(point.dx, point.dy, overlay.size.width - point.dx, overlay.size.height - point.dy),
+      position: RelativeRect.fromRect(overlay.globalToLocal(point) & Size.zero, Offset.zero & overlay.size),
       items: _fileMenu(entry),
     );
     if (mounted && action != null) await _fileAction(action, entry);
@@ -691,7 +727,11 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
         leading: _selectMode ? Checkbox(value: all, onChanged: (_) => _toggleGroup(group)) : const Icon(Icons.folder_copy_outlined),
         title: Text(first.receiverAlias + ' · ' + DateFormat.Hm().format(first.timestamp.toLocal())),
         subtitle: Text(group.entries.length.toString() + _tr(' ملفاً محملاً في هذه العملية', ' loaded files in this transfer')),
-        trailing: Icon(expanded ? Icons.expand_less : Icons.expand_more),
+        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+          IconButton(tooltip: _tr('تحديد العملية كاملة', 'Select entire transfer'),
+            icon: const Icon(Icons.playlist_add_check), onPressed: _busy ? null : () => _selectWholeTransfer(group)),
+          Icon(expanded ? Icons.expand_less : Icons.expand_more),
+        ]),
         onTap: () => setState(() {
           if (!_expandedTransfers.add(group.key)) _expandedTransfers.remove(group.key);
         }),
@@ -737,7 +777,10 @@ class _SendHistoryPageState extends State<SendHistoryPage> {
           constraints: const BoxConstraints(maxWidth: 780),
           child: Column(
             children: [
-              _controls(),
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.48),
+                child: SingleChildScrollView(child: _controls()),
+              ),
               Expanded(child: ResponsiveListView.builder(
         maxWidth: 780,
         controller: _scroll,
