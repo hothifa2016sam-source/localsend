@@ -6,6 +6,13 @@ class SendHistoryEntry {
   final DateTime timestamp;
   final bool succeeded;
   final String? sourcePath;
+  final String? receiverFingerprint;
+
+  // Existing records already encode the session UUID in the record ID.
+  String get sessionId {
+    final separator = id.indexOf('_');
+    return separator > 0 ? id.substring(0, separator) : id;
+  }
 
   const SendHistoryEntry({
     required this.id,
@@ -15,6 +22,7 @@ class SendHistoryEntry {
     required this.timestamp,
     required this.succeeded,
     this.sourcePath,
+    this.receiverFingerprint,
   });
 
   factory SendHistoryEntry.fromJson(Map<String, dynamic> json) {
@@ -26,6 +34,7 @@ class SendHistoryEntry {
       timestamp: DateTime.parse(json['timestamp'] as String).toUtc(),
       succeeded: json['succeeded'] as bool? ?? false,
       sourcePath: json['sourcePath'] as String?,
+      receiverFingerprint: json['receiverFingerprint'] as String?,
     );
   }
 
@@ -37,5 +46,6 @@ class SendHistoryEntry {
         'timestamp': timestamp.toUtc().toIso8601String(),
         'succeeded': succeeded,
         'sourcePath': sourcePath,
+        'receiverFingerprint': receiverFingerprint,
       };
 }
