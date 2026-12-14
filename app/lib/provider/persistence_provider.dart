@@ -24,6 +24,7 @@ import 'package:localsend_isolates/constants.dart';
 import 'package:localsend_isolates/model/device.dart';
 import 'package:localsend_isolates/model/stored_security_context.dart';
 import 'package:logging/logging.dart';
+import 'package:path/path.dart' as p;
 import 'package:refena_flutter/refena_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
@@ -271,7 +272,15 @@ class PersistenceService {
   }
 
   // Zero means keep sent-file records until they are manually removed.
-  int getSendHistoryRetentionDays() => _prefs.getInt(_sendHistoryRetentionDays) ?? 30;
+  int getSendHistoryRetentionDays() => _prefs.getInt(_sendHistoryRetentionDays) ?? 0;
+
+  // Read the legacy data without decoding it on the UI isolate.
+  List<String> getLegacySendHistoryRaw() => _prefs.getStringList(_sendHistory) ?? [];
+
+  String? getSendHistoryDatabasePath() {
+    final store = SharedPreferencesStorePlatform.instance;
+    return store is SharedPreferencesFile ? p.join(p.dirname(store.getPath()), 'send_history.sqlite3') : null;
+  }
 
   Future<void> setSendHistoryRetentionDays(int days) async {
     await _prefs.setInt(_sendHistoryRetentionDays, days);
